@@ -27,5 +27,5 @@ jobs:
         run: |
           git config --local user.email "github-actions[bot]@https://github.com"
           git config --local user.name "github-actions[bot]"
-          git add forever_eu_horde_archive.json
+         git add forever_eu_horde_archive.json catalog_cache.json
           git diff --quiet && git diff --staged --quiet || (git commit -m "Update EU Horde AH prices" && git push)
