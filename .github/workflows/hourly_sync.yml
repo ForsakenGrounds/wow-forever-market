@@ -2,8 +2,8 @@ name: Hourly EU Horde AH Sync
 
 on:
   schedule:
-    - cron: '15 * * * *' # Запуск каждый час в :15 минут 24/7
-  workflow_dispatch:      # Позволяет запустить вручную кнопкой в любой момент
+    - cron: '15 * * * *'
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -27,5 +27,6 @@ jobs:
         run: |
           git config --local user.email "github-actions[bot]@https://github.com"
           git config --local user.name "github-actions[bot]"
-         git add forever_eu_horde_archive.json catalog_cache.json
+          git add -f forever_eu_horde_archive.json
+          [ -f catalog_cache.json ] && git add -f catalog_cache.json || true
           git diff --quiet && git diff --staged --quiet || (git commit -m "Update EU Horde AH prices" && git push)
