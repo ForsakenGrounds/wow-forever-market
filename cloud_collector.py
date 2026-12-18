@@ -10,7 +10,6 @@ FACTION = "horde"
 ARCHIVE_FILE = "forever_eu_horde_archive.json"
 CATALOG_FILE = "catalog_cache.json"
 
-# Сколько дополнительных предметов из полного sitemap-каталога проверять за один часовой запуск
 BATCH_SIZE_PER_HOUR = 150
 
 HEADERS = {
@@ -26,7 +25,6 @@ def fetch_text(url):
     return raw.decode("utf-8", errors="ignore")
 
 def discover_all_item_urls(realm, faction):
-    # Проверяем нужно ли обновить кэш каталога (раз в 24 часа)
     if os.path.exists(CATALOG_FILE):
         age = time.time() - os.path.getmtime(CATALOG_FILE)
         if age < 86400:
@@ -37,10 +35,11 @@ def discover_all_item_urls(realm, faction):
                     return cached
 
     print("[Catalog] Discovering all items via sitemap.xml...")
-    item_map = {}  # str(item_id) -> slug
+    item_map = {}
     target_prefix = f"/auctionHouse/forever-eu/{realm}/{faction}/"
 
-    sitemaps_to_check = ["https://wowauctions.net"]
+    root_sitemap = "/".join(["https:/", "www.wowauctions.net", "sitemap.xml"])
+    sitemaps_to_check = [root_sitemap]
     visited = set()
 
     while sitemaps_to_check:
@@ -51,13 +50,11 @@ def discover_all_item_urls(realm, faction):
 
         try:
             xml = fetch_text(sm_url)
-            # Если это индекс сайтмапов — добавляем дочерние sitemap.xml
             for loc in re.findall(r"<loc>(https?://[^<]+)</loc>", xml):
                 if loc.endswith(".xml") or loc.endswith(".xml.gz"):
                     if "forever" in loc or "sitemap" in loc:
                         sitemaps_to_check.append(loc)
                 elif target_prefix in loc:
-                    # Пример: .../horde/black-lotus-13468
                     tail = loc.split(target_prefix, 1)[1].strip("/")
                     m = re.match(r"^([a-z0-9-]+)-(\d+)$", tail)
                     if m:
@@ -97,9 +94,8 @@ def main():
 
     now = int(time.time())
     found_items = {}
-    base_url = f"https://wowauctions.net{REALM}/{FACTION}"
+    base_url = "/".join(["https:/", "www.wowauctions.net", "auctionHouse", "forever-eu", REALM, FACTION])
 
-    # 1. Забираем топ активных предметов с главной страницы аукциона
     try:
         main_html = fetch_text(base_url)
         m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', main_html, re.S)
@@ -109,11 +105,9 @@ def main():
     except Exception as e:
         print(f"[Main Page] Error: {e}")
 
-    # 2. Получаем полный каталог из sitemap.xml и берём очередной батч предметов
     catalog = discover_all_item_urls(REALM, FACTION)
     if catalog:
         all_ids = sorted(catalog.keys(), key=lambda x: int(x))
-        # Сдвигаем окно каждый час, чтобы за сутки пройти весь каталог целиком
         hour_slot = int(now // 3600)
         start_idx = (hour_slot * BATCH_SIZE_PER_HOUR) % len(all_ids)
         batch_ids = []
