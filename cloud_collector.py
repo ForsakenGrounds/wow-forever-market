@@ -2,15 +2,15 @@ import os
 import re
 import time
 import json
-import gzip
 import urllib.request
 
 REALM = "pve-forever-eu"   # "pve-forever-eu", "pvp-forever-eu", "rppvp-forever-eu", "rp-forever-eu"
 FACTION = "horde"
 ARCHIVE_FILE = "forever_eu_horde_archive.json"
-CATALOG_FILE = "catalog_cache.json"
+ACTIVE_IDS_FILE = "catalog_cache.json"
 
-BATCH_SIZE_PER_HOUR = 150
+# Сколько предметов из общего диапазона проверять за один часовой запуск
+SCAN_BATCH_SIZE = 300
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -19,56 +19,7 @@ HEADERS = {
 
 def fetch_text(url):
     req = urllib.request.Request(url, headers=HEADERS)
-    raw = urllib.request.urlopen(req, timeout=25).read()
-    if raw[:2] == b"\x1f\x8b":
-        raw = gzip.decompress(raw)
-    return raw.decode("utf-8", errors="ignore")
-
-def discover_all_item_urls(realm, faction):
-    if os.path.exists(CATALOG_FILE):
-        age = time.time() - os.path.getmtime(CATALOG_FILE)
-        if age < 86400:
-            with open(CATALOG_FILE, "r", encoding="utf-8") as f:
-                cached = json.load(f)
-                if len(cached) > 100:
-                    print(f"[Catalog] Loaded {len(cached)} items from cache.")
-                    return cached
-
-    print("[Catalog] Discovering all items via sitemap.xml...")
-    item_map = {}
-    target_prefix = f"/auctionHouse/forever-eu/{realm}/{faction}/"
-
-    root_sitemap = "/".join(["https:/", "www.wowauctions.net", "sitemap.xml"])
-    sitemaps_to_check = [root_sitemap]
-    visited = set()
-
-    while sitemaps_to_check:
-        sm_url = sitemaps_to_check.pop(0)
-        if sm_url in visited:
-            continue
-        visited.add(sm_url)
-
-        try:
-            xml = fetch_text(sm_url)
-            for loc in re.findall(r"<loc>(https?://[^<]+)</loc>", xml):
-                if loc.endswith(".xml") or loc.endswith(".xml.gz"):
-                    if "forever" in loc or "sitemap" in loc:
-                        sitemaps_to_check.append(loc)
-                elif target_prefix in loc:
-                    tail = loc.split(target_prefix, 1)[1].strip("/")
-                    m = re.match(r"^([a-z0-9-]+)-(\d+)$", tail)
-                    if m:
-                        slug, item_id = m.group(1), m.group(2)
-                        item_map[item_id] = slug
-            time.sleep(0.4)
-        except Exception as e:
-            print(f"  [!] Sitemap error ({sm_url}): {e}")
-
-    print(f"[Catalog] Discovered {len(item_map)} total items in sitemap!")
-    if item_map:
-        with open(CATALOG_FILE, "w", encoding="utf-8") as f:
-            json.dump(item_map, f, separators=(",", ":"))
-    return item_map
+    return urllib.request.urlopen(req, timeout=20).read().decode("utf-8", errors="ignore")
 
 def extract_items_from_next_data(obj, found):
     if isinstance(obj, dict):
@@ -86,16 +37,39 @@ def extract_items_from_next_data(obj, found):
         for item in obj:
             extract_items_from_next_data(item, found)
 
+def build_classic_id_universe():
+    # Основные диапазоны торговых предметов в WoW Classic / Forever (реагенты, химия, экипировка, рецепты)
+    ids = []
+    ranges = [
+        (700, 9500),     # Вся базовая трава, руда, ткань, кожа, зелья, рецепты 1-60
+        (10000, 14600),  # Высокоуровневая химия (Black Lotus, фласки, чанты, эссенции)
+        (15000, 24500),  # Рейдовые реагенты, идолы, скарабеи, БоЕ эпики, рецепты AQ/Naxx
+    ]
+    for start_id, end_id in ranges:
+        ids.extend(range(start_id, end_id + 1))
+    return ids
+
 def main():
     archive = {}
     if os.path.exists(ARCHIVE_FILE):
         with open(ARCHIVE_FILE, "r", encoding="utf-8") as f:
             archive = json.load(f)
 
+    # Загружаем список уже подтверждённых живых ID, которые когда-либо встречались на аукционе
+    known_active = set()
+    if os.path.exists(ACTIVE_IDS_FILE):
+        with open(ACTIVE_IDS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, list):
+                known_active = set(int(x) for x in data)
+            elif isinstance(data, dict):
+                known_active = set(int(x) for x in data.keys())
+
     now = int(time.time())
     found_items = {}
     base_url = "/".join(["https:/", "www.wowauctions.net", "auctionHouse", "forever-eu", REALM, FACTION])
 
+    # 1. Забираем топ самых горячих лотов с главной страницы аукциона
     try:
         main_html = fetch_text(base_url)
         m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', main_html, re.S)
@@ -105,31 +79,47 @@ def main():
     except Exception as e:
         print(f"[Main Page] Error: {e}")
 
-    catalog = discover_all_item_urls(REALM, FACTION)
-    if catalog:
-        all_ids = sorted(catalog.keys(), key=lambda x: int(x))
-        hour_slot = int(now // 3600)
-        start_idx = (hour_slot * BATCH_SIZE_PER_HOUR) % len(all_ids)
-        batch_ids = []
-        for i in range(min(BATCH_SIZE_PER_HOUR, len(all_ids))):
-            batch_ids.append(all_ids[(start_idx + i) % len(all_ids)])
+    # 2. Обходим очередной батч из 300 ID общего диапазона Classic/Forever
+    universe = build_classic_id_universe()
+    hour_slot = int(now // 3600)
+    start_idx = (hour_slot * SCAN_BATCH_SIZE) % len(universe)
 
-        print(f"[Batch] Scanning {len(batch_ids)} items from full catalog (index {start_idx}..{start_idx + len(batch_ids)})...")
-        for item_id_str in batch_ids:
-            item_id = int(item_id_str)
-            if item_id in found_items:
-                continue
-            slug = catalog[item_id_str]
+    batch = []
+    for i in range(SCAN_BATCH_SIZE):
+        batch.append(universe[(start_idx + i) % len(universe)])
+
+    print(f"[Discovery Batch] Scanning {len(batch)} IDs (range {batch[0]}..{batch[-1]})...")
+    for item_id in batch:
+        if item_id in found_items:
+            continue
+        try:
+            html = fetch_text(f"{base_url}/item-{item_id}")
+            im = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
+            if im:
+                extract_items_from_next_data(json.loads(im.group(1)), found_items)
+            time.sleep(0.25)
+        except Exception:
+            continue
+
+    # 3. Также обновляем уже найденные ранее активные предметы (до 150 штук за проход)
+    priority_list = sorted(known_active - set(found_items.keys()))
+    if priority_list:
+        p_start = (hour_slot * 150) % len(priority_list)
+        p_batch = [priority_list[(p_start + i) % len(priority_list)] for i in range(min(150, len(priority_list)))]
+        print(f"[Known Refresh] Updating {len(p_batch)} previously discovered items...")
+        for item_id in p_batch:
             try:
-                html = fetch_text(f"{base_url}/{slug}-{item_id}")
+                html = fetch_text(f"{base_url}/item-{item_id}")
                 im = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
                 if im:
                     extract_items_from_next_data(json.loads(im.group(1)), found_items)
-                time.sleep(0.35)
+                time.sleep(0.25)
             except Exception:
                 continue
 
-    print(f"Total items updated this run: {len(found_items)}")
+    # Обновляем реестр подтверждённых живых предметов
+    known_active.update(found_items.keys())
+    print(f"Total items updated this run: {len(found_items)} | Total known active catalog: {len(known_active)}")
 
     for item_id, stats in found_items.items():
         key = str(item_id)
@@ -139,6 +129,9 @@ def main():
 
     with open(ARCHIVE_FILE, "w", encoding="utf-8") as f:
         json.dump(archive, f, separators=(",", ":"))
+
+    with open(ACTIVE_IDS_FILE, "w", encoding="utf-8") as f:
+        json.dump(sorted(known_active), f, separators=(",", ":"))
 
 if __name__ == "__main__":
     main()
