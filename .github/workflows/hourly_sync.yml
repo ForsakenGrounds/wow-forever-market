@@ -1,0 +1,31 @@
+name: Hourly EU Horde AH Sync
+
+on:
+  schedule:
+    - cron: '15 * * * *' # Запуск каждый час в :15 минут 24/7
+  workflow_dispatch:      # Позволяет запустить вручную кнопкой в любой момент
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Run AH collector
+        run: python cloud_collector.py
+
+      - name: Commit and push updated prices
+        run: |
+          git config --local user.email "github-actions[bot]@https://github.com"
+          git config --local user.name "github-actions[bot]"
+          git add forever_eu_horde_archive.json
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Update EU Horde AH prices" && git push)
